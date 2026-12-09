@@ -33,6 +33,15 @@ void HELPER(gexit)(CPUARMState *env) {
     aarch64_restore_sp(env, cur_el);
     arm_rebuild_hflags(env);
     qemu_log_mask(CPU_LOG_INT, "gexit 0x%" PRIx64 " -> 0x%" PRIx64 "\n", old_pc, env->pc);
+
+    /* Restore x28 clobbered at GENTER to signal the TXM, so the kernel resumes
+     * with its callee-saved value intact. */
+    extern uint64_t g_x28_save;
+    extern int g_x28_pending;
+    if (g_x28_pending) {
+        env->xregs[28] = g_x28_save;
+        g_x28_pending = 0;
+    }
 }
 
 __attribute__((unused))

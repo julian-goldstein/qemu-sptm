@@ -9394,6 +9394,12 @@ static bool syndrome_is_sync_extabt(uint32_t syndrome)
 }
 
 /* Handle exception entry to a target EL which is using AArch64 */
+/* Pass a per-call signal to the TXM selector-38 handler through x28 (which it
+ * does not use) without disturbing the kernel, which relies on x28 being
+ * callee-saved: set it at GENTER, restore it at GEXIT. */
+uint64_t g_x28_save = 0;
+int g_x28_pending = 0;
+
 static void arm_cpu_do_interrupt_aarch64(CPUState *cs)
 {
     ARMCPU *cpu = ARM_CPU(cs);
@@ -9560,6 +9566,29 @@ static void arm_cpu_do_interrupt_aarch64(CPUState *cs)
         env->currentg = 1;
         env->esr_gl[new_el] = env->exception.syndrome;
         addr = env->gxf_entry_el[new_el];
+        /* Signal the TXM (via x28, which its selector-38 handler does not use)
+         * whether this is the AP-nonce poll loop (req[0]==38 && req[1]==0x12),
+         * so the TXM patch returns success(0) to end the loop while legit nonce
+         * calls (selector at req[2] behind a com.apple.* header) still get the
+         * real refusal (42) that code-sign tolerates. */
+        {
+            uint32_t req[8];
+            uint64_t x25v = env->xregs[25];
+            if (x25v && 0 == cpu_memory_rw_debug(cs, x25v, req, sizeof(req), false)) {
+                if (req[0] == 38 || req[2] == 38) {
+                    g_x28_save = env->xregs[28];
+                    g_x28_pending = 1;
+                    /* The AP-nonce poll loop feeds the previous refusal (42)
+                     * back as req[5] on each retry; a fresh call (initproc's,
+                     * which tolerates 42) has req[5]==0. Signal the TXM to
+                     * return success only for the retries, ending the loop
+                     * without faking the nonce for the code-sign path. */
+                    env->xregs[28] =
+                        (req[0] == 38 && req[1] == 0x12 && req[3] == 5 && req[5] == 0x2a)
+                            ? 0xDEAD : 0;
+                }
+            }
+        }
         break;
     default:
         cpu_abort(cs, "Unhandled exception 0x%x\n", cs->exception_index);
