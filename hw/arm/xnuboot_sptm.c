@@ -431,13 +431,23 @@ static void arm_load_xnu_sptm(ARMCPU *cpu, MachineState *ms, struct xnu_boot_inf
         info->tc_f.len
     );
 
-    address_space_write(
-        &address_space_memory,
-        rd_base_phys,
-        MEMTXATTRS_UNSPECIFIED,
-        info->ramdisk_f.buf,
-        info->ramdisk_f.len
-    );
+    // RAMDisk: instead of copying the whole image into dram (which commits one
+    // host page of anonymous RAM per ramdisk page, so a full-OS ramdisk would
+    // need tens of GB), expose the already-mmap'd MAP_PRIVATE (copy-on-write)
+    // ramdisk buffer directly as a guest-RAM subregion overlapping dram at
+    // rd_base_phys. Guest reads fault in pages from the backing file on demand;
+    // guest writes land on private COW pages (never the file). Host RAM cost is
+    // only the pages the guest actually touches, making a large (full iOS
+    // System) ramdisk practical. rd_base_phys is page-aligned (ROUND_NEXT_PAGE
+    // above) and the mmap covers ROUND_NEXT_PAGE(len) bytes.
+    {
+        MemoryRegion *rd_mr = g_new0(MemoryRegion, 1);
+        uint64_t rd_size = ROUND_NEXT_PAGE(info->ramdisk_f.len);
+        memory_region_init_ram_ptr(rd_mr, NULL, "ramdisk", rd_size,
+                                   info->ramdisk_f.buf);
+        memory_region_add_subregion_overlap(get_system_memory(),
+                                            rd_base_phys, rd_mr, 1);
+    }
 
     info->init_pc = vtop(&sptm_mi, sptm_mi.entrypoint);
     info->init_x0 = args_base_phys;
@@ -534,13 +544,23 @@ static void arm_load_xnu_nosptm(ARMCPU *cpu, MachineState *ms, struct xnu_boot_i
         info->tc_f.len
     );
 
-    address_space_write(
-        &address_space_memory,
-        rd_base_phys,
-        MEMTXATTRS_UNSPECIFIED,
-        info->ramdisk_f.buf,
-        info->ramdisk_f.len
-    );
+    // RAMDisk: instead of copying the whole image into dram (which commits one
+    // host page of anonymous RAM per ramdisk page, so a full-OS ramdisk would
+    // need tens of GB), expose the already-mmap'd MAP_PRIVATE (copy-on-write)
+    // ramdisk buffer directly as a guest-RAM subregion overlapping dram at
+    // rd_base_phys. Guest reads fault in pages from the backing file on demand;
+    // guest writes land on private COW pages (never the file). Host RAM cost is
+    // only the pages the guest actually touches, making a large (full iOS
+    // System) ramdisk practical. rd_base_phys is page-aligned (ROUND_NEXT_PAGE
+    // above) and the mmap covers ROUND_NEXT_PAGE(len) bytes.
+    {
+        MemoryRegion *rd_mr = g_new0(MemoryRegion, 1);
+        uint64_t rd_size = ROUND_NEXT_PAGE(info->ramdisk_f.len);
+        memory_region_init_ram_ptr(rd_mr, NULL, "ramdisk", rd_size,
+                                   info->ramdisk_f.buf);
+        memory_region_add_subregion_overlap(get_system_memory(),
+                                            rd_base_phys, rd_mr, 1);
+    }
 
     info->init_pc = vtop(&bkc_mi, bkc_mi.entrypoint);
     info->init_x0 = args_base_phys;

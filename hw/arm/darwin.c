@@ -497,7 +497,9 @@ static void darwin_init(MachineState *ms) {
     munmap(info->bootkc_f.buf, info->bootkc_f.len);
     munmap(info->dtree_f.buf, info->dtree_f.len);
     munmap(info->tc_f.buf, info->tc_f.len);
-    munmap(info->ramdisk_f.buf, info->ramdisk_f.len);
+    // NB: do NOT munmap ramdisk_f.buf — xnuboot_sptm now hands this mmap'd
+    // buffer to a live guest-RAM subregion (memory_region_init_ram_ptr); the
+    // guest reads/writes it for the lifetime of the machine.
     if (info->sptm) {
         munmap(info->sptm_f.buf, info->sptm_f.len);
         munmap(info->txm_f.buf, info->txm_f.len);
