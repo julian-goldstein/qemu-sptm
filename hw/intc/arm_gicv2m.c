@@ -57,6 +57,11 @@ struct ARMGICv2mState {
 
     uint32_t base_spi;
     uint32_t num_spi;
+    /*
+     * Apple's virtual platform MSI frame (AppleVirtualPlatformPCIEMSIController)
+     * is a GICv2m frame whose MSI_TYPER must also have bit 31 ("valid") set.
+     */
+    bool apple_typer_valid;
 };
 
 static void gicv2m_set_irq(void *opaque, int irq)
@@ -81,6 +86,9 @@ static uint64_t gicv2m_read(void *opaque, hwaddr offset,
     case V2M_MSI_TYPER:
         val = (s->base_spi + 32) << 16;
         val |= s->num_spi;
+        if (s->apple_typer_valid) {
+            val |= BIT(31);
+        }
         return val;
     case V2M_MSI_IIDR:
         /* We don't have any valid implementor so we leave that field as zero
@@ -173,6 +181,7 @@ static void gicv2m_init(Object *obj)
 static const Property gicv2m_properties[] = {
     DEFINE_PROP_UINT32("base-spi", ARMGICv2mState, base_spi, 0),
     DEFINE_PROP_UINT32("num-spi", ARMGICv2mState, num_spi, 64),
+    DEFINE_PROP_BOOL("apple-typer-valid", ARMGICv2mState, apple_typer_valid, false),
 };
 
 static void gicv2m_class_init(ObjectClass *klass, const void *data)

@@ -6,6 +6,7 @@
  * SPDX-License-Identifier: GPL-2.0-or-later
  */
 #include "qemu/osdep.h"
+#include "qemu/log.h"
 #include "cpu.h"
 #include "helper.h"
 #include "accel/tcg/cpu-loop.h"
@@ -322,6 +323,13 @@ void arm_cpu_do_transaction_failed(CPUState *cs, hwaddr physaddr,
     ARMCPU *cpu = ARM_CPU(cs);
     CPUARMState *env = &cpu->env;
     ARMMMUFaultInfo fi = {};
+
+    qemu_log_mask(LOG_GUEST_ERROR,
+                  "bus error: %s of %u bytes at phys 0x%" HWADDR_PRIx
+                  " (virt 0x%" VADDR_PRIx ", pc 0x%" PRIx64 ")\n",
+                  access_type == MMU_DATA_STORE ? "write" :
+                  access_type == MMU_INST_FETCH ? "exec" : "read",
+                  size, physaddr, addr, (uint64_t)env->pc);
 
     /*
      * For M-profile, CCR.BFHFNMIGN lets software executing at a negative

@@ -17,6 +17,10 @@
 #include "qemu/aio-wait.h"
 #include "hw/core/sysbus.h"
 #include "hw/core/irq.h"
+#include "system/address-spaces.h"
+#include "system/memory.h"
+#include "qemu/int128.h"
+#include "qemu/rcu.h"
 #include "apple-gfx.h"
 #include "trace.h"
 
@@ -38,17 +42,35 @@ typedef bool(^IOSFCMapMemory)(uint64_t phys, uint64_t len, bool ro, void **va,
 @property (readwrite, nonatomic) bool usingIOSurfaceMapper;
 @end
 
+/*
+ * Newer versions of ParavirtualizedGraphics.framework (seen on macOS 26)
+ * dropped the mapMemory/unmapMemory callbacks of the IOSurface host device.
+ * Instead the device is told up front where guest physical memory lives in
+ * our address space, through a PGMemoryMapDescriptor.
+ */
+typedef struct PGGuestPhysicalRange_s {
+    uint64_t physicalAddress;
+    uint64_t length;
+    void *hostAddress;
+} PGGuestPhysicalRange_s;
+
+@interface PGMemoryMapDescriptor : NSObject
+-(void)addRange:(PGGuestPhysicalRange_s)range;
+@end
+
 @interface PGIOSurfaceHostDeviceDescriptor : NSObject
 -(PGIOSurfaceHostDeviceDescriptor *)init;
 @property (readwrite, nonatomic, copy, nullable) IOSFCMapMemory mapMemory;
 @property (readwrite, nonatomic, copy, nullable) IOSFCUnmapMemory unmapMemory;
 @property (readwrite, nonatomic, copy, nullable) IOSFCRaiseInterrupt raiseInterrupt;
+@property (readwrite, nonatomic, retain, nullable) PGMemoryMapDescriptor *memoryMapDescriptor;
+@property (readwrite, nonatomic) uint64_t mmioLength;
 @end
 
 @interface PGIOSurfaceHostDevice : NSObject
 -(instancetype)initWithDescriptor:(PGIOSurfaceHostDeviceDescriptor *)desc;
--(uint32_t)mmioReadAtOffset:(size_t)offset;
--(void)mmioWriteAtOffset:(size_t)offset value:(uint32_t)value;
+-(uint64_t)mmioReadAtOffset:(uint64_t)offset;
+-(void)mmioWriteAtOffset:(uint64_t)offset value:(uint64_t)value;
 @end
 
 struct AppleGFXMapSurfaceMemoryJob;
@@ -176,6 +198,26 @@ static bool apple_gfx_mmio_unmap_surface_memory(void *ptr)
     return true;
 }
 
+static bool apple_gfx_mmio_add_ram_range(Int128 start, Int128 len,
+                                         const MemoryRegion *mr,
+                                         hwaddr offset_in_region, void *opaque)
+{
+    PGMemoryMapDescriptor *map = opaque;
+
+    if (memory_region_is_ram((MemoryRegion *)mr) &&
+        !memory_region_is_ram_device((MemoryRegion *)mr) &&
+        !memory_region_is_rom((MemoryRegion *)mr)) {
+        PGGuestPhysicalRange_s range = {
+            .physicalAddress = int128_get64(start),
+            .length = int128_get64(len),
+            .hostAddress = (uint8_t *)memory_region_get_ram_ptr((MemoryRegion *)mr) +
+                           offset_in_region,
+        };
+        [map addRange:range];
+    }
+    return false;
+}
+
 static PGIOSurfaceHostDevice *apple_gfx_prepare_iosurface_host_device(
     AppleGFXMMIOState *s)
 {
@@ -183,19 +225,32 @@ static PGIOSurfaceHostDevice *apple_gfx_prepare_iosurface_host_device(
         [PGIOSurfaceHostDeviceDescriptor new];
     PGIOSurfaceHostDevice *iosfc_host_dev;
 
-    iosfc_desc.mapMemory =
-        ^bool(uint64_t phys, uint64_t len, bool ro, void **va, void *e, void *f) {
-            *va = apple_gfx_mmio_map_surface_memory(phys, len, ro);
+    if ([iosfc_desc respondsToSelector:@selector(setMemoryMapDescriptor:)]) {
+        /* macOS 26 style: describe guest RAM once instead of mapping on demand */
+        PGMemoryMapDescriptor *map = [NSClassFromString(@"PGMemoryMapDescriptor") new];
+        FlatView *fv;
 
-            trace_apple_gfx_iosfc_map_memory(phys, len, ro, va, e, f, *va);
+        RCU_READ_LOCK_GUARD();
+        fv = address_space_to_flatview(&address_space_memory);
+        flatview_for_each_range(fv, apple_gfx_mmio_add_ram_range, map);
+        iosfc_desc.memoryMapDescriptor = map;
+        iosfc_desc.mmioLength = 0x10000;
+        [map release];
+    } else {
+        iosfc_desc.mapMemory =
+            ^bool(uint64_t phys, uint64_t len, bool ro, void **va, void *e, void *f) {
+                *va = apple_gfx_mmio_map_surface_memory(phys, len, ro);
 
-            return *va != NULL;
-        };
+                trace_apple_gfx_iosfc_map_memory(phys, len, ro, va, e, f, *va);
 
-    iosfc_desc.unmapMemory =
-        ^bool(void *va, void *b, void *c, void *d, void *e, void *f) {
-            return apple_gfx_mmio_unmap_surface_memory(va);
-        };
+                return *va != NULL;
+            };
+
+        iosfc_desc.unmapMemory =
+            ^bool(void *va, void *b, void *c, void *d, void *e, void *f) {
+                return apple_gfx_mmio_unmap_surface_memory(va);
+            };
+    }
 
     iosfc_desc.raiseInterrupt = ^bool(uint32_t vector) {
         trace_apple_gfx_iosfc_raise_irq(vector);
